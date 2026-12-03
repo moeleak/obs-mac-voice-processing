@@ -1,5 +1,8 @@
-# Builds NixOS/nixpkgs#591713's obs-studio and the plugins that now evaluate
-# on aarch64-darwin, in a relaxed sandbox, as nixpkgs-review-gha does.
+# Builds NixOS/nixpkgs#591713's obs-studio (OBS 33) in a relaxed sandbox, as
+# nixpkgs-review-gha does, checks that its bundle's binaries find what they
+# link, and builds its wrapOBS with this plugin; then puts the filter on a
+# microphone with OBS's mac-capture from the wrapped app and the plugin from
+# where the wrapper's OBS_PLUGINS_PATH points.
 name: nixpkgs-591713
 on:
   push:
@@ -11,32 +14,111 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 300
     env:
-      NIXPKGS: github:moeleak/nixpkgs/a1eb721baa94c4cec09d20316e5a30aae9f8cc0a
+      NIXPKGS: github:moeleak/nixpkgs/32648eea1e2f59f5486926236ee264dc942285f6
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             sandbox = relaxed
+
       - name: Build obs-studio
-        run: nix build -L --no-link "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio"
-      - name: Build the plugins
+        run: nix build -L --out-link obs "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio"
+
+      - name: Check the bundle's links
         run: |
-          plugins="input-overlay obs-3d-effect obs-aitum-multistream obs-backgroundremoval obs-bilibili-stream
-            obs-command-source obs-dir-watch-media obs-gradient-source obs-hyperion obs-livesplit-one obs-markdown
-            obs-move-transition obs-multi-rtmp obs-mute-filter obs-noise obs-retro-effects obs-rgb-levels
-            obs-scale-to-sound obs-scene-as-transition obs-shaderfilter obs-source-record obs-source-switcher
-            obs-stroke-glow-shadow obs-teleport obs-text-pthread obs-transition-table obs-vaapi
-            obs-vertical-canvas obs-vintage-filter obs-websocket pixel-art"
-          attrs=""
-          for p in $plugins; do attrs="$attrs $NIXPKGS#legacyPackages.aarch64-darwin.obs-studio-plugins.$p"; done
-          nix build --no-link --keep-going $attrs > build.log 2>&1 || true
-          echo "== per plugin"
-          for p in $plugins; do
-            if nix build --no-link "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio-plugins.$p" > /dev/null 2>&1; then
-              echo "ok   $p"
-            else
-              echo "FAIL $p"
-              nix log "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio-plugins.$p" 2>/dev/null | grep -iE "error|not found|unsupported|CMake Error" | head -5 | sed "s/^/     $p: /"
+          out=$(readlink obs)
+          contents=$out/Applications/OBS.app/Contents
+          status=0
+          fail() { echo "FAIL $*"; status=1; }
+          # Every Mach-O file, outside symlinks into the store (Qt, CEF).
+          find "$out" -type f -print0 | while IFS= read -r -d '' file; do
+            if file -b "$file" | grep Mach-O > /dev/null; then printf '%s\n' "$file"; fi
+          done > machos
+          echo "$(wc -l < machos) Mach-O files"
+          # otool reads "file (member)" as an archive's member: CEF's helpers'
+          # names end in parentheses.
+          otool() { ln -sf "${@: -1}" "$RUNNER_TEMP/macho"; command otool "${@:1:$#-1}" "$RUNNER_TEMP/macho"; }
+          while IFS= read -r binary; do
+            # Nothing may point into the build tree.
+            if otool -l "$binary" | grep /nix/var/nix/builds > /dev/null; then
+              fail "$binary refers to the build tree"
             fi
+            case $binary in
+              "$contents"/*) ;;
+              *) continue ;; # libobs and obs-frontend-api to build with
+            esac
+            # In the bundle, @rpath resolves through the binary's rpaths, then
+            # OBS's: @executable_path is OBS's, but a CEF helper's own.
+            case $binary in
+              *"/OBS Helper"*.app/Contents/MacOS/*) exe=$(dirname "$binary") ;;
+              *) exe=$contents/MacOS ;;
+            esac
+            rpaths=$( { otool -l "$binary"; otool -l "$contents/MacOS/OBS"; } \
+              | awk '$1 == "cmd" && $2 == "LC_RPATH" { getline; getline; print $2 }')
+            while read -r dep; do
+              case $dep in
+                /usr/lib/* | /System/* | /nix/store/*) ;;
+                @rpath/*)
+                  found=
+                  while read -r rpath; do
+                    rpath=${rpath//@executable_path/$exe}
+                    rpath=${rpath//@loader_path/$(dirname "$binary")}
+                    if [ -e "$rpath/${dep#@rpath/}" ]; then found=1; break; fi
+                  done <<< "$rpaths"
+                  [ -n "$found" ] || fail "$binary: $dep not found" ;;
+                @executable_path/*) [ -e "${dep//@executable_path/$exe}" ] || fail "$binary: $dep not found" ;;
+                @loader_path/*) [ -e "${dep//@loader_path/$(dirname "$binary")}" ] || fail "$binary: $dep not found" ;;
+                *) fail "$binary links $dep" ;;
+              esac
+            done < <(otool -L "$binary" | tail -n +2 | awk '{ print $1 }')
+          done < machos
+          echo "== install names to build plugins with:"
+          otool -D "$out/Frameworks/libobs.framework/Versions/A/libobs" "$out/lib/obs-frontend-api.dylib"
+          echo "== OBS's rpaths:"
+          otool -l "$contents/MacOS/OBS" | awk '$1 == "cmd" && $2 == "LC_RPATH" { getline; getline; print $2 }'
+          ls "$contents/Frameworks" "$contents/PlugIns"
+          plutil -lint "$contents/Info.plist"
+          plutil -p "$contents/Info.plist" | grep -E "Version|Executable"
+          # OBS starts: dyld loads what it links before main.
+          for obs in "$contents/MacOS/OBS" "$out/bin/obs"; do
+            log=$("$obs" --version 2>&1) || true
+            echo "$obs: $log"
+            if grep -q "Library not loaded" <<< "$log"; then fail "$obs does not start"; fi
           done
+          exit $status
+
+      - name: Build OBS with the plugin
+        run: |
+          nix build -L --out-link wrapped --impure --expr "
+            let pkgs = (builtins.getFlake \"$NIXPKGS\").legacyPackages.aarch64-darwin;
+            in pkgs.wrapOBS { plugins = [ (pkgs.callPackage $PWD/package.nix { }) ]; }"
+
+      - name: Inspect the wrapped app
+        run: |
+          app=wrapped/Applications/OBS.app
+          ls -l wrapped/bin "$app/Contents" "$app/Contents/MacOS" wrapped/lib/obs-plugins
+          ls "$app/Contents/PlugIns/"
+          plutil -lint "$app/Contents/Info.plist"
+          # The wrapper OBS.app starts, with where the plugins are.
+          strings "$app/Contents/MacOS/OBS" | grep -E "OBS_PLUGINS_PATH|OBS-wrapped"
+          codesign -dv "$app/Contents/MacOS/OBS" 2>&1 | grep -E "^(Identifier|Signature)"
+          # Where OBS looks for a plugin in OBS_PLUGINS_PATH.
+          plugin=wrapped/lib/obs-plugins/obs-mac-voice-processing.plugin
+          test -x "$plugin/Contents/MacOS/obs-mac-voice-processing"
+          otool -L "$plugin/Contents/MacOS/obs-mac-voice-processing"
+
+      - name: Put the filter on a microphone
+        run: |
+          # The test loads its modules from an app's PlugIns: mac-capture from
+          # the wrapped app's, and the plugin from OBS_PLUGINS_PATH.
+          app=$(mktemp -d)/OBS.app
+          mkdir -p "$app/Contents/PlugIns"
+          ln -s "$PWD/wrapped/Applications/OBS.app/Contents/Frameworks" "$app/Contents/"
+          ln -s "$PWD/wrapped/Applications/OBS.app/Contents/PlugIns/mac-capture.plugin" "$app/Contents/PlugIns/"
+          ln -s "$PWD/wrapped/lib/obs-plugins/obs-mac-voice-processing.plugin" "$app/Contents/PlugIns/"
+          simde=$(nix build --no-link --print-out-paths "$NIXPKGS#legacyPackages.aarch64-darwin.simde")
+          .github/scripts/test-voice-processing "$app" \
+            "$(readlink obs)/Frameworks/libobs.framework/Headers" "$simde/include"
