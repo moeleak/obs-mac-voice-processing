@@ -1,0 +1,57 @@
+# Builds nixpkgs' OBS plugins on aarch64-darwin against NixOS/nixpkgs#591713's
+# obs-studio, to see which build there and which install the bundle
+# (lib/obs-plugins/<name>.plugin) that OBS loads on macOS.
+name: darwin-plugins
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      NIXPKGS: github:moeleak/nixpkgs/d9fd4b467c8e41903d34d1116e5ba4a9cf0b4103
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = relaxed
+
+      - name: Build obs-studio
+        run: nix build -L --no-link "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio"
+
+      - name: Build the plugins
+        run: |
+          nixpkgs="(builtins.getFlake \"$NIXPKGS\").outPath"
+          nix eval --impure --json --expr "
+            builtins.mapAttrs (n: p: { out = p.outPath; drv = p.drvPath; })
+              (import ./.github/darwin-plugins.nix { nixpkgs = $nixpkgs; })" > plugins.json
+          echo "$(jq length plugins.json) plugins"
+          nix-build --keep-going --no-out-link .github/darwin-plugins.nix --arg nixpkgs "$nixpkgs" \
+            > /dev/null 2> build.log || true
+          grep -E "^error: (Cannot build|build of)|^       Reason" build.log || true
+
+      - name: Report
+        run: |
+          jq -r 'to_entries[] | "\(.key) \(.value.out) \(.value.drv)"' plugins.json \
+            | while read -r name out drv; do
+            if [ -e "$out" ]; then
+              bundles=$(cd "$out" && ls -d lib/obs-plugins/*.plugin 2> /dev/null | tr '\n' ' ')
+              echo "BUILT $name: ${bundles:-no bundle}"
+              (cd "$out" && find . -maxdepth 4 -not -path './share/*' | sort | sed 's/^/    /' | head -25)
+            elif log=$(nix log "$drv" 2> /dev/null); then
+              echo "FAILED $name"
+              tail -25 <<< "$log" | sed 's/^/    /'
+            else
+              echo "FAILED $name: a dependency failed"
+              grep -F "$(basename "$drv")" build.log | sed 's/^/    /' | head -5
+            fi
+          done | tee report.txt
+          echo
+          grep -cE "^BUILT" report.txt || true
+          grep -E "^(BUILT|FAILED)" report.txt | sort
