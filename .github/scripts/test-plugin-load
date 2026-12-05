@@ -70,21 +70,25 @@ fi
 wait "$pid" 2> /dev/null
 exited=$?
 
-modules=
-if [ -n "$log" ]; then
-	modules=$(awk '/Loaded Modules:/ { m = 1; next } m && /-----/ { m = 0 } m' "$log")
-fi
+# OBS lists a loaded module's file name on a line of its own; other threads
+# write between those lines, so the list has no reliable end.
+missing=
 for bundle in "$plugins"/*.plugin; do
 	name=$(basename "$bundle" .plugin)
 	if [ -n "$log" ]; then
 		grep -F -- "$name" "$log" | grep -v -E "^[0-9:.]+: +(┣obs_init_module\(|$name(\.plugin)?$)" | sed 's/^/    /' | head -12
 	fi
-	if grep -q -F -- "$name" <<< "$modules"; then
+	if [ -n "$log" ] && grep -q -E "^[0-9:.]+: +$name(\.plugin)?$" "$log"; then
 		echo "LOADED $name"
 	else
 		echo "NOT LOADED $name"
+		missing=1
 	fi
 done
+if [ -n "$missing" ] && [ -n "$log" ]; then
+	echo "    == the log from its modules on:"
+	sed -n '/Loaded Modules:/,$p' "$log" | head -120 | sed 's/^/    /'
+fi
 if [ -z "$alive" ]; then
 	echo "OBS EXITED (status $exited) with $(ls "$plugins" | tr '\n' ' ')"
 	tail -15 "$work/stdout" | sed 's/^/    /'
