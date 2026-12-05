@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Starts OBS.app ($1) as Launch Services would, by its bundle's executable,
-# with a scene that has a browser source, and checks that a minute later OBS
-# still runs, with CEF's helpers. With $2, also that OBS loaded that plugin.
+# Starts OBS.app ($1) with a scene that has a browser source, by its bundle's
+# executable, or through Launch Services as Finder does (LAUNCH=open), and
+# checks that a minute later OBS still runs, with CEF's helpers. With $2,
+# also that OBS loaded that plugin.
 set -uo pipefail
 
 app=$(cd "$1" && pwd)
@@ -11,7 +12,8 @@ plugin=${2-}
 exe=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
 config="$HOME/Library/Application Support/obs-studio"
 work=$(mktemp -d)
-echo "== $app/Contents/MacOS/$exe"
+launch=${LAUNCH:-exec}
+echo "== $app/Contents/MacOS/$exe ($launch)"
 
 pkill -f "OBS Helper" || true
 rm -rf "$config"
@@ -58,9 +60,24 @@ cat > "$config/basic/scenes/Test.json" << EOF
 }
 EOF
 
-"$app/Contents/MacOS/$exe" --multi --collection Test --profile Test --disable-updater \
-	--disable-missing-files-check > "$work/stdout" 2>&1 &
-pid=$!
+arguments=(--multi --collection Test --profile Test --disable-updater --disable-missing-files-check)
+if [ "$launch" = open ]; then
+	pkill -x OBS || true
+	open -n "$app" --stdout "$work/stdout" --stderr "$work/stdout" --args "${arguments[@]}"
+	pid=
+	for _ in $(seq 15); do
+		sleep 1
+		pid=$(pgrep -n -x OBS || true)
+		[ -z "$pid" ] || break
+	done
+	if [ -z "$pid" ]; then
+		echo "FAIL: OBS did not start"
+		exit 1
+	fi
+else
+	"$app/Contents/MacOS/$exe" "${arguments[@]}" > "$work/stdout" 2>&1 &
+	pid=$!
+fi
 
 alive=1
 for _ in $(seq 30); do
@@ -74,7 +91,9 @@ helpers=$(pgrep -lf "OBS Helper" || true)
 
 status=0
 if [ -n "$alive" ]; then
-	echo "OBS still runs"
+	echo "OBS still runs: $(ps -o command= -p "$pid" | cut -c1-200)"
+	# How Launch Services knows it.
+	lsappinfo info -only name,bundlepath,pid,applicationtype "$(lsappinfo find pid="$pid")" || true
 	kill "$pid"
 	for _ in $(seq 10); do
 		sleep 1
@@ -83,8 +102,8 @@ if [ -n "$alive" ]; then
 	kill -9 "$pid" 2> /dev/null || true
 	wait "$pid" 2> /dev/null
 else
-	wait "$pid"
-	echo "FAIL: OBS exited with status $?"
+	wait "$pid" 2> /dev/null
+	echo "FAIL: OBS exited (status $?)"
 	status=1
 fi
 
