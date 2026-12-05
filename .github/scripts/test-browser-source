@@ -3,8 +3,8 @@
 #
 # Starts OBS.app ($1) with a scene that has a browser source, by its bundle's
 # executable, or through Launch Services as Finder does (LAUNCH=open), and
-# checks that a minute later OBS still runs, with CEF's helpers. With $2,
-# also that OBS loaded that plugin.
+# checks that a minute later OBS still runs, as this app to Launch Services,
+# with CEF's helpers. With $2, also that OBS loaded that plugin.
 set -uo pipefail
 
 app=$(cd "$1" && pwd)
@@ -92,8 +92,14 @@ helpers=$(pgrep -lf "OBS Helper" || true)
 status=0
 if [ -n "$alive" ]; then
 	echo "OBS still runs: $(ps -o command= -p "$pid" | cut -c1-200)"
-	# How Launch Services knows it.
-	lsappinfo info -only name,bundlepath,pid,applicationtype "$(lsappinfo find pid="$pid")" || true
+	# How Launch Services knows it: the Dock keeps the app at this path.
+	info=$(lsappinfo info -only name,bundlepath,pid,applicationtype "$(lsappinfo find pid="$pid")" || true)
+	echo "$info"
+	bundle=$(sed -n 's/^"LSBundlePath"="\(.*\)"$/\1/p' <<< "$info")
+	if [ "$(cd -P "$bundle" 2> /dev/null && pwd -P)" != "$(cd -P "$app" && pwd -P)" ]; then
+		echo "FAIL: Launch Services knows it as ${bundle:-(nothing)}"
+		status=1
+	fi
 	kill "$pid"
 	for _ in $(seq 10); do
 		sleep 1

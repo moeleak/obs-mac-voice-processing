@@ -3,8 +3,7 @@
 # link, and builds its wrapOBS with this plugin; then puts the filter on a
 # microphone with OBS's mac-capture from the wrapped app and the plugin from
 # where the wrapper's OBS_PLUGINS_PATH points, and opens a browser source in
-# OBS, in the wrapped app, and in the app wrapOBS made before it kept OBS's
-# name (OLD_NIXPKGS), where CEF did not find its helpers.
+# OBS and in the wrapped app, started by its executable and as Finder does.
 name: nixpkgs-591713
 on:
   push:
@@ -17,10 +16,6 @@ jobs:
     timeout-minutes: 300
     env:
       NIXPKGS: github:moeleak/nixpkgs/58645b8642d7461b90dc978536c100cb2699eb12
-      # wrapOBS with the plugins in the app's PlugIns (a), and as an app that
-      # starts obs-studio's OBS with OBS_PLUGINS_PATH (b).
-      NIXPKGS_A: github:moeleak/nixpkgs/61b6d12055930d65cb11829ef8414c190a73586f
-      NIXPKGS_B: github:moeleak/nixpkgs/002e48d22fb7016f8e5e04d62c27a325e9f71180
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -98,37 +93,40 @@ jobs:
 
       - name: Build OBS with the plugin
         run: |
-          for build in "wrapped-a $NIXPKGS_A" "wrapped-b $NIXPKGS_B"; do
-            read -r link nixpkgs <<< "$build"
-            nix build -L --out-link "$link" --impure --expr "
-              let pkgs = (builtins.getFlake \"$nixpkgs\").legacyPackages.aarch64-darwin;
-              in pkgs.wrapOBS { plugins = [ (pkgs.callPackage $PWD/package.nix { }) ]; }"
-          done
+          nix build -L --out-link wrapped --impure --expr "
+            let pkgs = (builtins.getFlake \"$NIXPKGS\").legacyPackages.aarch64-darwin;
+            in pkgs.wrapOBS { plugins = [ (pkgs.callPackage $PWD/package.nix { }) ]; }"
 
-      - name: Inspect the wrapped apps
+      - name: Inspect the wrapped app
         run: |
-          for wrapped in wrapped-a wrapped-b; do
-            echo "== $wrapped"
-            (cd -P "$wrapped" && find . -maxdepth 5 -not -path "*/PlugIns/*" | sort | while read -r file; do
-              if [ -L "$file" ]; then echo "$file -> $(readlink "$file")"; else echo "$file"; fi
-            done)
-            ls "$wrapped/Applications/OBS.app/Contents/PlugIns" 2> /dev/null | tr '\n' ' ' || true
-            echo
-            plutil -lint "$wrapped/Applications/OBS.app/Contents/Info.plist"
-            strings "$wrapped/bin/obs" | grep -E "OBS_PLUGINS_PATH|MacOS/OBS" || true
-            codesign -dv "$wrapped/Applications/OBS.app/Contents/MacOS/OBS" 2>&1 | grep -E "^(Executable|Identifier|Signature)"
-            "$wrapped/bin/obs" --version
+          app=wrapped/Applications/OBS.app
+          ls -l wrapped/bin "$app/Contents" "$app/Contents/MacOS" wrapped/lib/obs-plugins
+          ls "$app/Contents/PlugIns/"
+          plutil -lint "$app/Contents/Info.plist"
+          diff <(plutil -p "$(readlink obs)/Applications/OBS.app/Contents/Info.plist") \
+            <(plutil -p "$app/Contents/Info.plist") || true
+          # The bundle starts the wrapper, which starts OBS with where the
+          # plugins are.
+          exe=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+          strings "$app/Contents/MacOS/$exe" | grep -E "OBS_PLUGINS_PATH|MacOS/OBS"
+          readlink wrapped/bin/obs
+          for binary in "$app/Contents/MacOS/"*; do
+            codesign -dv "$binary" 2>&1 | grep -E "^(Executable|Identifier|Signature)"
           done
+          # Where OBS looks for a plugin in OBS_PLUGINS_PATH.
+          plugin=wrapped/lib/obs-plugins/obs-mac-voice-processing.plugin
+          test -x "$plugin/Contents/MacOS/obs-mac-voice-processing"
+          otool -L "$plugin/Contents/MacOS/obs-mac-voice-processing"
 
       - name: Put the filter on a microphone
         run: |
           # The test loads its modules from an app's PlugIns: mac-capture from
-          # OBS's, and the plugin from where wrapOBS (b) has it.
+          # the wrapped app's, and the plugin from OBS_PLUGINS_PATH.
           app=$(mktemp -d)/OBS.app
           mkdir -p "$app/Contents/PlugIns"
-          ln -s "$(readlink obs)/Applications/OBS.app/Contents/Frameworks" "$app/Contents/"
-          ln -s "$(readlink obs)/Applications/OBS.app/Contents/PlugIns/mac-capture.plugin" "$app/Contents/PlugIns/"
-          ln -s "$PWD/wrapped-b/lib/obs-plugins/obs-mac-voice-processing.plugin" "$app/Contents/PlugIns/"
+          ln -s "$PWD/wrapped/Applications/OBS.app/Contents/Frameworks" "$app/Contents/"
+          ln -s "$PWD/wrapped/Applications/OBS.app/Contents/PlugIns/mac-capture.plugin" "$app/Contents/PlugIns/"
+          ln -s "$PWD/wrapped/lib/obs-plugins/obs-mac-voice-processing.plugin" "$app/Contents/PlugIns/"
           simde=$(nix build --no-link --print-out-paths "$NIXPKGS#legacyPackages.aarch64-darwin.simde")
           .github/scripts/test-voice-processing "$app" \
             "$(readlink obs)/Frameworks/libobs.framework/Headers" "$simde/include"
@@ -139,10 +137,8 @@ jobs:
           status=0
           test=.github/scripts/test-browser-source
           LAUNCH=open $test "$(readlink obs)/Applications/OBS.app" || { echo "== FAILED: obs-studio (open)"; status=1; }
-          for wrapped in wrapped-a wrapped-b; do
-            for launch in exec open; do
-              LAUNCH=$launch $test "$wrapped/Applications/OBS.app" obs-mac-voice-processing \
-                || { echo "== FAILED: $wrapped ($launch)"; status=1; }
-            done
+          for launch in exec open; do
+            LAUNCH=$launch $test wrapped/Applications/OBS.app obs-mac-voice-processing \
+              || { echo "== FAILED: wrapped ($launch)"; status=1; }
           done
           exit $status
