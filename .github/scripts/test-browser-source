@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Starts OBS.app ($1) as Launch Services would, by its bundle's executable,
+# with a scene that has a browser source, and checks that a minute later OBS
+# still runs, with CEF's helpers. With $2, also that OBS loaded that plugin.
+set -uo pipefail
+
+app=$(cd "$1" && pwd)
+plugin=${2-}
+exe=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+config="$HOME/Library/Application Support/obs-studio"
+work=$(mktemp -d)
+echo "== $app/Contents/MacOS/$exe"
+
+pkill -f "OBS Helper" || true
+rm -rf "$config"
+mkdir -p "$config/basic/scenes" "$config/basic/profiles/Test"
+
+# No permissions dialog, no auto-configuration wizard (FirstRun means it ran
+# before), and OBS 33.0.3 as the last version.
+printf '%s\n' '[General]' 'MacOSPermissionsDialogLastShown=99' 'LastVersion=553648131' \
+	> "$config/global.ini"
+printf '%s\n' '[General]' 'FirstRun=true' > "$config/user.ini"
+printf '%s\n' '[General]' 'Name=Test' '[Video]' 'BaseCX=640' 'BaseCY=360' 'OutputCX=640' 'OutputCY=360' \
+	> "$config/basic/profiles/Test/basic.ini"
+
+echo '<html><body style="background: red">browser source</body></html>' > "$work/page.html"
+cat > "$config/basic/scenes/Test.json" << EOF
+{
+  "name": "Test",
+  "current_scene": "Scene",
+  "current_program_scene": "Scene",
+  "scene_order": [{ "name": "Scene" }],
+  "sources": [
+    {
+      "id": "browser_source",
+      "versioned_id": "browser_source",
+      "name": "Browser",
+      "uuid": "6f1d1f2e-6c55-4c5e-9a43-000000000001",
+      "settings": { "is_local_file": true, "local_file": "$work/page.html", "width": 640, "height": 360 }
+    },
+    {
+      "id": "scene",
+      "versioned_id": "scene",
+      "name": "Scene",
+      "uuid": "6f1d1f2e-6c55-4c5e-9a43-000000000002",
+      "settings": {
+        "id_counter": 1,
+        "items": [{ "name": "Browser", "source_uuid": "6f1d1f2e-6c55-4c5e-9a43-000000000001", "id": 1, "visible": true }]
+      }
+    }
+  ],
+  "groups": [],
+  "transitions": [],
+  "current_transition": "Fade",
+  "transition_duration": 300
+}
+EOF
+
+"$app/Contents/MacOS/$exe" --multi --collection Test --profile Test --disable-updater \
+	--disable-missing-files-check > "$work/stdout" 2>&1 &
+pid=$!
+
+alive=1
+for _ in $(seq 30); do
+	sleep 2
+	if ! kill -0 "$pid" 2> /dev/null; then
+		alive=
+		break
+	fi
+done
+helpers=$(pgrep -lf "OBS Helper" || true)
+
+status=0
+if [ -n "$alive" ]; then
+	echo "OBS still runs"
+	kill "$pid"
+	for _ in $(seq 10); do
+		sleep 1
+		kill -0 "$pid" 2> /dev/null || break
+	done
+	kill -9 "$pid" 2> /dev/null || true
+	wait "$pid" 2> /dev/null
+else
+	wait "$pid"
+	echo "FAIL: OBS exited with status $?"
+	status=1
+fi
+
+echo "== CEF's helpers:"
+echo "${helpers:-(none)}"
+[ -n "$helpers" ] || status=1
+
+log=$(ls -t "$config/logs/"*.txt 2> /dev/null | head -1)
+if [ -n "$log" ]; then
+	echo "== $log:"
+	grep -i -E "browser|cef|helper|error|warning|failed" "$log" | head -60
+	modules=$(awk '/Loaded Modules:/ { m = 1; next } m && /-----/ { m = 0 } m' "$log")
+	echo "== loaded modules:"
+	echo "$modules"
+	if [ -n "$plugin" ] && ! grep -q -- "$plugin" <<< "$modules"; then
+		echo "FAIL: did not load $plugin"
+		status=1
+	fi
+else
+	echo "FAIL: no log"
+	status=1
+fi
+
+if [ "$status" -ne 0 ]; then
+	echo "== stdout:"
+	tail -40 "$work/stdout"
+	find "$HOME/Library/Logs/DiagnosticReports" -newer "$work/page.html" -name "*.ips" \
+		-exec echo "== {}:" \; -exec head -c 6000 {} \; -exec echo \; 2> /dev/null
+fi
+
+pkill -f "OBS Helper" || true
+exit $status
