@@ -1,6 +1,5 @@
-# nixpkgs' OBS plugins whose dependencies exist on aarch64-darwin, with the
-# platforms widened so that they build there: as they are (plain), and with
-# the warnings that are errors as warnings again (lenient).
+# nixpkgs' OBS plugins that are available on aarch64-darwin: as they are
+# (plain), and with the warnings that are errors as warnings again (lenient).
 { nixpkgs }:
 let
   pkgs = import nixpkgs {
@@ -10,8 +9,6 @@ let
   inherit (pkgs) lib;
   isDrv = v: (builtins.tryEval (lib.isDerivation v)).value or false;
   evaluates = p: (builtins.tryEval (builtins.seq p.drvPath true)).success;
-  widen =
-    p: p.overrideAttrs (o: { meta = (o.meta or { }) // { platforms = lib.platforms.all; }; });
   lenient =
     p:
     p.overrideAttrs (
@@ -30,11 +27,11 @@ let
           }
       )
     );
-  plain = lib.filterAttrs (n: evaluates) (
-    lib.mapAttrs (n: widen) (lib.filterAttrs (n: isDrv) pkgs.obs-studio-plugins)
-  );
+  plain = lib.filterAttrs (n: evaluates) (lib.filterAttrs (n: isDrv) pkgs.obs-studio-plugins);
 in
 {
   inherit plain;
+  # OBS with those of them that built.
+  wrapped = { names }: pkgs.wrapOBS { plugins = map (name: plain.${name}) names; };
   lenient = lib.filterAttrs (n: evaluates) (lib.mapAttrs (n: lenient) plain);
 }

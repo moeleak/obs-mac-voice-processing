@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Starts OBS.app ($1) with the plugins' bundles in the directory $2 as
-# OBS_PLUGINS_PATH, and reports for each whether OBS loaded it.
+# Starts OBS ($1, its executable or wrapOBS's) with the plugins' bundles in the
+# directory $2 as OBS_PLUGINS_PATH, and reports for each whether OBS loaded it.
 set -uo pipefail
 
-app=$(cd "$1" && pwd)
+obs=$1
 plugins=$(cd "$2" && pwd)
 config="$HOME/Library/Application Support/obs-studio"
 work=$(mktemp -d)
@@ -41,7 +41,7 @@ cat > "$config/basic/scenes/Test.json" << JSON
 }
 JSON
 
-OBS_PLUGINS_PATH=$plugins "$app/Contents/MacOS/OBS" --multi --collection Test --profile Test \
+OBS_PLUGINS_PATH=$plugins "$obs" --multi --collection Test --profile Test \
 	--disable-updater --disable-missing-files-check --disable-shutdown-check \
 	> "$work/stdout" 2>&1 < /dev/null &
 pid=$!
@@ -77,7 +77,7 @@ fi
 for bundle in "$plugins"/*.plugin; do
 	name=$(basename "$bundle" .plugin)
 	if [ -n "$log" ]; then
-		grep -F -- "$name" "$log" | grep -v -F "Loaded Modules" | sed 's/^/    /' | head -12
+		grep -F -- "$name" "$log" | grep -v -E "^[0-9:.]+: +(┣obs_init_module\(|$name(\.plugin)?$)" | sed 's/^/    /' | head -12
 	fi
 	if grep -q -F -- "$name" <<< "$modules"; then
 		echo "LOADED $name"
