@@ -114,7 +114,7 @@ jobs:
           nix-build --out-link wrapped .github/darwin-plugins.nix --arg nixpkgs "$nixpkgs" -A wrapped \
             --arg names "$(jq -R -s -c 'split("\n") | map(select(. != ""))' names | sed 's/,/ /g')"
           ls -l wrapped/lib/obs-plugins/
-          .github/scripts/test-plugin-load wrapped/bin/obs wrapped/lib/obs-plugins < /dev/null 2>&1 | tee all.txt
+          SHOW_MODULES=1 .github/scripts/test-plugin-load wrapped/bin/obs wrapped/lib/obs-plugins < /dev/null 2>&1 | tee all.txt
           echo
           grep -E "^(LOADED|NOT LOADED|OBS EXITED|== .*no bundle)" load.txt | sort
           echo "all together: $(grep -c "^LOADED" all.txt) loaded, $(grep -c "^NOT LOADED" all.txt) not, $(grep -c "^OBS EXITED" all.txt) exits"

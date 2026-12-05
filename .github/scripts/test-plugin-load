@@ -70,8 +70,7 @@ fi
 wait "$pid" 2> /dev/null
 exited=$?
 
-# OBS lists a loaded module's file name on a line of its own; other threads
-# write between those lines, so the list has no reliable end.
+# OBS lists a loaded module's file name on a line of its own.
 missing=
 for bundle in "$plugins"/*.plugin; do
 	name=$(basename "$bundle" .plugin)
@@ -85,9 +84,9 @@ for bundle in "$plugins"/*.plugin; do
 		missing=1
 	fi
 done
-if [ -n "$missing" ] && [ -n "$log" ]; then
+if [ -n "$missing${SHOW_MODULES-}" ] && [ -n "$log" ]; then
 	echo "    == the log from its modules on:"
-	sed -n '/Loaded Modules:/,$p' "$log" | head -120 | sed 's/^/    /'
+	sed -n '/Loaded Modules:/,$p' "$log" | head -110 | cut -c1-150 | sed 's/^/    /'
 fi
 if [ -z "$alive" ]; then
 	echo "OBS EXITED (status $exited) with $(ls "$plugins" | tr '\n' ' ')"
