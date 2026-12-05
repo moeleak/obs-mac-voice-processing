@@ -41,8 +41,10 @@ cat > "$config/basic/scenes/Test.json" << JSON
 }
 JSON
 
+# Unfiltered: OBS's log leaves out entries after 30 alike in a row, as the
+# names of the loaded modules are.
 OBS_PLUGINS_PATH=$plugins "$obs" --multi --collection Test --profile Test \
-	--disable-updater --disable-missing-files-check --disable-shutdown-check \
+	--disable-updater --disable-missing-files-check --disable-shutdown-check --unfiltered_log \
 	> "$work/stdout" 2>&1 < /dev/null &
 pid=$!
 
