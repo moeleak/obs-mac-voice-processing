@@ -1,6 +1,6 @@
 # Builds nixpkgs' OBS plugins on aarch64-darwin against NixOS/nixpkgs#591713's
-# obs-studio, to see which build there and which install the bundle
-# (lib/obs-plugins/<name>.plugin) that OBS loads on macOS.
+# obs-studio with a setup hook for plugins, to see which build there, what
+# they install, and which OBS loads.
 name: darwin-plugins
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 300
     env:
-      NIXPKGS: github:moeleak/nixpkgs/d9fd4b467c8e41903d34d1116e5ba4a9cf0b4103
+      NIXPKGS: github:moeleak/nixpkgs/a3574586d2e23785585ce8f8521211576f1daf54
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -23,35 +23,86 @@ jobs:
             sandbox = relaxed
 
       - name: Build obs-studio
-        run: nix build -L --no-link "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio"
+        run: |
+          nix build -L --out-link obs "$NIXPKGS#legacyPackages.aarch64-darwin.obs-studio"
+          ls -l obs/ obs/Library/ obs/Frameworks/
+          cat obs/nix-support/setup-hook
 
       - name: Build the plugins
         run: |
           nixpkgs="(builtins.getFlake \"$NIXPKGS\").outPath"
           nix eval --impure --json --expr "
-            builtins.mapAttrs (n: p: { out = p.outPath; drv = p.drvPath; })
-              (import ./.github/darwin-plugins.nix { nixpkgs = $nixpkgs; })" > plugins.json
+            let sets = import ./.github/darwin-plugins.nix { nixpkgs = $nixpkgs; };
+            in builtins.mapAttrs (n: p: {
+              out = p.outPath;
+              drv = p.drvPath;
+              lenientOut = sets.lenient.\${n}.outPath or \"/none\";
+              lenientDrv = sets.lenient.\${n}.drvPath or \"/none\";
+            }) sets.plain" > plugins.json
           echo "$(jq length plugins.json) plugins"
           nix-build --keep-going --no-out-link .github/darwin-plugins.nix --arg nixpkgs "$nixpkgs" \
-            > /dev/null 2> build.log || true
+            -A plain > /dev/null 2> build.log || true
           grep -E "^error: (Cannot build|build of)|^       Reason" build.log || true
+          # Those that failed, again with warnings as warnings.
+          jq -r 'to_entries[] | "\(.key) \(.value.out)"' plugins.json | while read -r name out; do
+            [ -e "$out" ] || echo "-A lenient.$name"
+          done > failed
+          if [ -s failed ]; then
+            # shellcheck disable=SC2046
+            nix-build --keep-going --no-out-link .github/darwin-plugins.nix --arg nixpkgs "$nixpkgs" \
+              $(cat failed) > /dev/null 2> lenient.log || true
+          fi
 
       - name: Report
         run: |
-          jq -r 'to_entries[] | "\(.key) \(.value.out) \(.value.drv)"' plugins.json \
-            | while read -r name out drv; do
+          errors() { grep -E "rror[: ]|FAILED|not found|No such|undefined|unsupported" | grep -v -E "^\s*(Running|@nix)" | cut -c1-300 | awk '!seen[$0]++' | head -14 | sed 's/^/    /'; }
+          tree() { (cd "$1" && find . -not -path "*/locale/*" -not -path "./nix-support*" | sort | head -70 | sed 's/^/    /'); }
+          jq -r 'to_entries[] | "\(.key) \(.value.out) \(.value.drv) \(.value.lenientOut) \(.value.lenientDrv)"' plugins.json \
+            | while read -r name out drv lenientOut lenientDrv; do
             if [ -e "$out" ]; then
-              bundles=$(cd "$out" && ls -d lib/obs-plugins/*.plugin 2> /dev/null | tr '\n' ' ')
-              echo "BUILT $name: ${bundles:-no bundle}"
-              (cd "$out" && find . -maxdepth 4 -not -path './share/*' | sort | sed 's/^/    /' | head -25)
-            elif log=$(nix log "$drv" 2> /dev/null); then
-              echo "FAILED $name"
-              tail -25 <<< "$log" | sed 's/^/    /'
+              echo "BUILT $name: $(cd "$out" && ls -d lib/obs-plugins/*.plugin 2> /dev/null | tr '\n' ' ')"
+              tree "$out"
+            elif [ -e "$lenientOut" ]; then
+              echo "LENIENT $name: $(cd "$lenientOut" && ls -d lib/obs-plugins/*.plugin 2> /dev/null | tr '\n' ' ')"
+              echo "    == as errors:"
+              nix log "$drv" 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g' | errors
+              echo "    == warnings: $(nix log "$lenientDrv" 2> /dev/null | grep -o -E "\[-W[^]]*\]" | sort | uniq -c | tr '\n' ' ')"
+              tree "$lenientOut"
             else
-              echo "FAILED $name: a dependency failed"
-              grep -F "$(basename "$drv")" build.log | sed 's/^/    /' | head -5
+              echo "FAILED $name"
+              if log=$(nix log "$lenientDrv" 2> /dev/null) || log=$(nix log "$drv" 2> /dev/null); then
+                sed 's/\x1b\[[0-9;]*m//g' <<< "$log" | errors
+                echo "    == tail:"
+                sed 's/\x1b\[[0-9;]*m//g' <<< "$log" | tail -12 | cut -c1-300 | sed 's/^/    /'
+              else
+                echo "    a dependency failed"
+                grep -F -e "$(basename "$drv")" -e "$(basename "$lenientDrv")" build.log lenient.log 2> /dev/null | cut -c1-300 | sed 's/^/    /' | head -5
+              fi
             fi
           done | tee report.txt
           echo
-          grep -cE "^BUILT" report.txt || true
-          grep -E "^(BUILT|FAILED)" report.txt | sort
+          grep -E "^(BUILT|LENIENT|FAILED)" report.txt | sort
+
+      - name: Load the plugins in OBS
+        if: ${{ !cancelled() }}
+        run: |
+          all=$(mktemp -d)
+          jq -r 'to_entries[] | "\(.key) \(.value.out) \(.value.lenientOut)"' plugins.json > built
+          while read -r name out lenientOut; do
+            path=
+            if [ -e "$out" ]; then path=$out; elif [ -e "$lenientOut" ]; then path=$lenientOut; else continue; fi
+            if ! ls -d "$path"/lib/obs-plugins/*.plugin > /dev/null 2>&1; then
+              echo "== $name: no bundle"
+              continue
+            fi
+            echo "== $name"
+            dir=$(mktemp -d)
+            ln -s "$path"/lib/obs-plugins/*.plugin "$dir/"
+            ln -s "$path"/lib/obs-plugins/*.plugin "$all/"
+            .github/scripts/test-plugin-load obs/Applications/OBS.app "$dir" < /dev/null
+          done < built 2>&1 | tee load.txt
+          echo "== all together"
+          .github/scripts/test-plugin-load obs/Applications/OBS.app "$all" < /dev/null 2>&1 | tee all.txt
+          echo
+          grep -E "^(LOADED|NOT LOADED|OBS EXITED|== .*no bundle)" load.txt | sort
+          echo "all together: $(grep -c "^LOADED" all.txt) loaded, $(grep -c "^NOT LOADED" all.txt) not, $(grep -c "^OBS EXITED" all.txt) exits"

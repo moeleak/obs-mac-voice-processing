@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Starts OBS.app ($1) with the plugins' bundles in the directory $2 as
+# OBS_PLUGINS_PATH, and reports for each whether OBS loaded it.
+set -uo pipefail
+
+app=$(cd "$1" && pwd)
+plugins=$(cd "$2" && pwd)
+config="$HOME/Library/Application Support/obs-studio"
+work=$(mktemp -d)
+
+rm -rf "$config"
+mkdir -p "$config/basic/scenes" "$config/basic/profiles/Test"
+# No permissions dialog, no auto-configuration wizard (FirstRun means it ran
+# before), and OBS 33.0.3 as the last version.
+printf '%s\n' '[General]' 'MacOSPermissionsDialogLastShown=99' 'LastVersion=553648131' \
+	> "$config/global.ini"
+printf '%s\n' '[General]' 'FirstRun=true' > "$config/user.ini"
+printf '%s\n' '[General]' 'Name=Test' '[Video]' 'BaseCX=640' 'BaseCY=360' 'OutputCX=640' 'OutputCY=360' \
+	> "$config/basic/profiles/Test/basic.ini"
+cat > "$config/basic/scenes/Test.json" << JSON
+{
+  "name": "Test",
+  "current_scene": "Scene",
+  "current_program_scene": "Scene",
+  "scene_order": [{ "name": "Scene" }],
+  "sources": [
+    {
+      "id": "scene",
+      "versioned_id": "scene",
+      "name": "Scene",
+      "uuid": "6f1d1f2e-6c55-4c5e-9a43-000000000002",
+      "settings": { "id_counter": 0, "items": [] }
+    }
+  ],
+  "groups": [],
+  "transitions": [],
+  "current_transition": "Fade",
+  "transition_duration": 300
+}
+JSON
+
+OBS_PLUGINS_PATH=$plugins "$app/Contents/MacOS/OBS" --multi --collection Test --profile Test \
+	--disable-updater --disable-missing-files-check --disable-shutdown-check \
+	> "$work/stdout" 2>&1 < /dev/null &
+pid=$!
+
+log=
+for _ in $(seq 60); do
+	sleep 1
+	kill -0 "$pid" 2> /dev/null || break
+	log=$(find "$config/logs" -name "*.txt" 2> /dev/null | head -1)
+	if [ -n "$log" ] && grep -q "Loaded Modules:" "$log"; then
+		sleep 4
+		break
+	fi
+done
+
+alive=
+if kill -0 "$pid" 2> /dev/null; then
+	alive=1
+	kill "$pid"
+	for _ in $(seq 10); do
+		sleep 1
+		kill -0 "$pid" 2> /dev/null || break
+	done
+	kill -9 "$pid" 2> /dev/null || true
+fi
+wait "$pid" 2> /dev/null
+exited=$?
+
+modules=
+if [ -n "$log" ]; then
+	modules=$(awk '/Loaded Modules:/ { m = 1; next } m && /-----/ { m = 0 } m' "$log")
+fi
+for bundle in "$plugins"/*.plugin; do
+	name=$(basename "$bundle" .plugin)
+	if [ -n "$log" ]; then
+		grep -F -- "$name" "$log" | grep -v -F "Loaded Modules" | sed 's/^/    /' | head -12
+	fi
+	if grep -q -F -- "$name" <<< "$modules"; then
+		echo "LOADED $name"
+	else
+		echo "NOT LOADED $name"
+	fi
+done
+if [ -z "$alive" ]; then
+	echo "OBS EXITED (status $exited) with $(ls "$plugins" | tr '\n' ' ')"
+	tail -15 "$work/stdout" | sed 's/^/    /'
+	[ -z "$log" ] || tail -8 "$log" | sed 's/^/    /'
+	find "$HOME/Library/Logs/DiagnosticReports" -newer "$config/global.ini" -name "*.ips" \
+		-exec echo "    == {}:" \; -exec head -c 3000 {} \; -exec echo \; 2> /dev/null
+fi
+pkill -f "OBS Helper" || true
