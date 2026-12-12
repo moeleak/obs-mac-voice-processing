@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 300
     env:
-      NIXPKGS: github:moeleak/nixpkgs/21c323990abdbcaf4227d280d9927426e9db0296
+      NIXPKGS: github:moeleak/nixpkgs/7447b61fbc2b367f37131dec854af763f066e602
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
